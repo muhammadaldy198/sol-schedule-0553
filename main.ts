@@ -2,7 +2,7 @@
 // track closes per bar, buy oversold clips, trim winners fast.
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 const DROP = 0.02, LOOK = 24, HOLD = 72, TAKE = 0.08, STOP = -0.12; // batch hello bar orders
-const BRAKE = 0.09, CLIP = 350n, SLIP = 10000;
+const BRAKE = 0.09, CLIP = 350n, SLIP = 10000; // hello batch bar orders schedule
 const hist = new Map<string, number[]>();
 const opened = new Map<string, { px: number; seq: number }>();
 let peak = 0, coolUntil = -1;
