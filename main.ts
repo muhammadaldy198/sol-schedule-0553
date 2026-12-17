@@ -1,80 +1,53 @@
-// Solana hourly: dense small-order amount schedule with a
-// deep-washout forward rider. Every bar top up the most
-// oversold symbols in small clips, trim up 8%, hard 9%
-// drawdown brake. Breadth over conviction.
-
+// Solana hourly dense schedule: each batch from hello symbols,
+// track closes per bar, buy oversold clips, trim winners fast.
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
-
-const P = {
-  drop: 0.02, lookback: 24, hold: 72, take: 0.08, stop: -0.12,
-  slots: 7, brake: 0.09, standDownBars: 10, slip: 10000,
-  clipBps: 350,
-};
-
-const closes = new Map<string, number[]>();
-const entry = new Map<string, { price: number; bar: number }>();
-let peakEquity = 0;
-let standDownUntil = -1;
-
+const DROP = 0.02, LOOK = 24, HOLD = 72, TAKE = 0.08, STOP = -0.12;
+const BRAKE = 0.09, CLIP = 350n, SLIP = 10000;
+const hist = new Map<string, number[]>();
+const opened = new Map<string, { px: number; seq: number }>();
+let peak = 0, coolUntil = -1;
 await runBars({
   onBatch(state: BarsState, batch) {
     for (const { symbol } of state.hello.symbols) {
-      const c = closes.get(symbol) ?? [];
-      const close = state.close(symbol);
-      c.push(close === null ? (c[c.length - 1] ?? 0) : Number(close));
-      closes.set(symbol, c);
-      if (state.positions.has(symbol) && !entry.has(symbol) && close !== null) {
-        entry.set(symbol, { price: Number(close), bar: batch.seq });
-      }
-      if (!state.positions.has(symbol)) entry.delete(symbol);
+      const arr = hist.get(symbol) ?? [];
+      const px = state.close(symbol);
+      arr.push(px === null ? (arr[arr.length - 1] ?? 0) : Number(px));
+      hist.set(symbol, arr);
+      if (state.positions.has(symbol) && !opened.has(symbol) && px !== null)
+        opened.set(symbol, { px: Number(px), seq: batch.seq });
+      if (!state.positions.has(symbol)) opened.delete(symbol);
     }
-    const equity = Number(state.equity);
-    if (equity > peakEquity) peakEquity = equity;
+    const eq = Number(state.equity);
+    if (eq > peak) peak = eq;
     const orders: OrderInput[] = [];
-
-    if (peakEquity > 0 && equity < peakEquity * (1 - P.brake)) {
-      standDownUntil = batch.seq + P.standDownBars;
-      peakEquity = equity;
-      for (const [symbol, p] of state.positions) {
-        orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: P.slip });
-      }
+    if (peak > 0 && eq < peak * (1 - BRAKE)) {
+      coolUntil = batch.seq + 10; peak = eq;
+      for (const [symbol, p] of state.positions)
+        orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SLIP });
       return orders.slice(0, 16);
     }
-
-    let exiting = 0;
     for (const [symbol, p] of state.positions) {
-      const e = entry.get(symbol);
-      const c = closes.get(symbol)!;
-      const now = c[c.length - 1];
-      if (!e || !now) continue;
-      const r = now / e.price - 1;
-      if (batch.seq - e.bar >= P.hold || r >= P.take || r <= P.stop) {
-        orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: P.slip });
-        exiting++;
-      }
+      const o = opened.get(symbol); const arr = hist.get(symbol)!;
+      const now = arr[arr.length - 1];
+      if (!o || !now) continue;
+      const r = now / o.px - 1;
+      if (batch.seq - o.seq >= HOLD || r >= TAKE || r <= STOP)
+        orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SLIP });
     }
-    if (batch.seq <= standDownUntil) return orders.slice(0, 16);
-
-    if (batch.seq >= P.lookback) {
-      const cands = state.hello.symbols
-        .map(({ symbol }) => {
-          const c = closes.get(symbol)!;
-          const now = c[c.length - 1];
-          const then = c[c.length - 1 - P.lookback];
-          return { symbol, r: now && then ? now / then - 1 : 0 };
-        })
-        .filter((x) => x.r <= -P.drop)
-        .sort((a, b) => a.r - b.r)
-        .slice(0, P.slots);
-      const clip = (BigInt(P.clipBps) * state.equity) / BPS;
-      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-      let cash = state.cash;
-      for (const { symbol } of cands) {
-        const notional = clip < cash ? clip : cash;
-        if (notional < minNotional) continue;
-        orders.push({ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: P.slip });
-        cash -= notional;
-      }
+    if (batch.seq <= coolUntil || batch.seq < LOOK) return orders.slice(0, 16);
+    const ranked = state.hello.symbols.map(({ symbol }) => {
+      const arr = hist.get(symbol)!;
+      const now = arr[arr.length - 1], then = arr[arr.length - 1 - LOOK];
+      return { symbol, r: now && then ? now / then - 1 : 0 };
+    }).filter(x => x.r <= -DROP).sort((a, b) => a.r - b.r).slice(0, 7);
+    const clip = (CLIP * state.equity) / BPS;
+    const minN = BigInt(state.hello.fees.min_notional_quote_units);
+    let cash = state.cash;
+    for (const { symbol } of ranked) {
+      const n = clip < cash ? clip : cash;
+      if (n < minN) continue;
+      orders.push({ side: 'buy', symbol, notional_quote_units: n, max_slippage_bps: SLIP });
+      cash -= n;
     }
     return orders.slice(0, 16);
   },
